@@ -116,6 +116,22 @@ const AUTH_PREFIX='rv_auth_v1_';
 let syncInProgress=false;
 const CONFLICT_KEY='rv_sync_conflicts_v1';
 const ROUND_TTL=86400000;
+const CLOSED_KEY='rv_closed_rounds_v1';
+const isCloseAction=a=>['finish','interrupt'].includes(a);
+function locallyClosed(id){
+  if(!id)return false;
+  const key=mappedId(id);
+  return Object.keys(readJson(CLOSED_KEY,{})).some(x=>mappedId(x)===key) ||
+    [...getQueue(),...conflicts()].some(x=>isCloseAction(x.action)&&roundKey(x)===key);
+}
+function rememberClosure(item){
+  const id=item.payload?.id;
+  if(!id)return;
+  const closed=readJson(CLOSED_KEY,{});
+  closed[id]={action:item.action,end:item.payload.end,recordedAt:now()};
+  writeJson(CLOSED_KEY,closed);
+}
+
 const conflicts=()=>readJson(CONFLICT_KEY,[]);
 function roundKey(item){
   const p=item.payload||{};
@@ -130,7 +146,7 @@ function archiveConflict(item,error){
 function expired(r){const t=Date.parse(r?.start);return Number.isFinite(t)&&Date.now()-t>=ROUND_TTL;}
 function newRoundId(){return 'R-'+(globalThis.crypto?.randomUUID?.()||makeQueueId());}
 function guardRound(){
-  if(!state.round || expired(state.round)){
+  if(!state.round || expired(state.round) || locallyClosed(state.round.id)){
     if(state.round){writeJson('rv_expired_'+state.round.id,state.round);clearActive();}
     logoutToLogin('La ronda ya no está vigente. Los registros pendientes se conservan.');return false;
   }return true;
@@ -168,6 +184,7 @@ function enqueueAction(action,payload){
     attempts:0
   });
   saveQueue(q);
+  if(isCloseAction(action))rememberClosure(q[q.length-1]);
   updateConnectivityUI();
 }
 
@@ -348,9 +365,6 @@ async function processQueue(){
       const item=[...heads.values()].find(x=>!tried.has(roundKey(x)||x.qid) && (!x.nextAttemptAt || Date.now()>=x.nextAttemptAt));
       if(!item)break;
       const key=roundKey(item);
-      if(key && conflicts().some(x=>roundKey(x)===key)){
-        archiveConflict(item,'Ronda con conflicto previo');continue;
-      }
       const payload=remapPayload(item.action,item.payload);
       try{
         if(item.action==='start')payload.clientRoundId=payload.clientRoundId||payload.id;
@@ -359,8 +373,14 @@ async function processQueue(){
         const result=await apiDirect(item.action,payload);
         if(result?.ok===true && (item.action!=='start'||result.id)){
           if(item.action==='start')replaceLocalRoundId(item.payload.id,result.id);
+          if(isCloseAction(item.action))rememberClosure(item);
           saveQueue(getQueue().filter(x=>x.qid!==item.qid));
         }else if(permanentCodes.has(result?.code)||['Existe una ronda diferente en curso','Ronda no encontrada','Este piso ya fue registrado'].includes(result?.error)){
+          // Los cierres no se descartan: conservar hasta confirmación o revisión.
+          // Un inicio rechazado por otra ronda activa puede resolverse al sincronizar su cierre.
+          if(isCloseAction(item.action) || (item.action==='start' && (result.code==='ROUND_ACTIVE_CONFLICT'||result.error==='Existe una ronda diferente en curso'))){
+            throw new Error(result.error||result.code);
+          }
           archiveConflict(item,result.error||result.code);
         }else throw new Error(result?.error||'Servidor sin confirmación');
       }catch(e){
@@ -386,7 +406,8 @@ window.addEventListener('pageshow',()=>processQueue());
 
 function exportPendingBackup(){
   const data={
-    version:'10.1-continuidad',
+    version:'10.2-cierre-definitivo',
+    closedRounds:readJson(CLOSED_KEY,{}),
     exportedAt:new Date().toISOString(),
     pending:getQueue(),
     conflicts:conflicts(),
@@ -460,7 +481,7 @@ function demoDb(){
 function saveDb(db){localStorage.setItem('rv_demo',JSON.stringify(db))}
 function activeKey(){return 'rv_active_'+normalizeRut(state.user?.rut||'')}
 function persistActive(){
-  if(state.user && state.round) localStorage.setItem(activeKey(),JSON.stringify(state.round));
+  if(state.user && state.round?.status==='En curso' && !locallyClosed(state.round.id)) localStorage.setItem(activeKey(),JSON.stringify(state.round));
 }
 function clearActive(){
   if(state.user) localStorage.removeItem(activeKey());
@@ -469,6 +490,7 @@ function getActive(){
   if(!state.user) return null;
   const r=readJson(activeKey(),null);
   if(expired(r)){writeJson('rv_expired_'+r.id,r);clearActive();return null;}
+  if(r && (r.status!=='En curso'||locallyClosed(r.id))){clearActive();return null;}
   return r;
 }
 function syncHomeForActive(){
@@ -483,6 +505,7 @@ function syncHomeForActive(){
     const registrados=(active.visits||[]).length;
     $('#resumeInfo').textContent=`${active.zone} · ${registrados} ${registrados===1?'sector/piso registrado':'sectores/pisos registrados'}`;
   }else{
+    state.round=null;
     resume.style.display='none';
     fresh.style.display='block';
   }
@@ -695,7 +718,7 @@ $('#btnLogin').onclick=async()=>{
   try{
     const local=getActive();
     const rr=await api('resume',{rut:state.user.rut});
-    if(rr?.ok && rr.round && !expired(rr.round) && !local && !getQueue().some(x=>['finish','interrupt'].includes(x.action)&&roundKey(x)===rr.round.id)){
+    if(rr?.ok && rr.round && rr.round.status==='En curso' && !expired(rr.round) && !local && !locallyClosed(rr.round.id) && (!DEVICE_ZONE||rr.round.zone===DEVICE_ZONE)){
       state.round=rr.round;
       state.selectedZone=rr.round.zone || DEVICE_ZONE;
       localStorage.setItem(activeKey(),JSON.stringify(rr.round));
@@ -1082,8 +1105,6 @@ $('#btnFinish').onclick=()=>withLoading('Guardando registro...',async()=>{
     endPhotoName:$('#endPhoto').files[0]?.name||''
   };
 
-  Object.assign(state.round,patch);
-
   const localDuration=fmtDuration(state.round.start,patch.end);
 
   const rf=await api('finish',{
@@ -1095,6 +1116,7 @@ $('#btnFinish').onclick=()=>withLoading('Guardando registro...',async()=>{
 
   if(!rf?.ok) return alert(rf?.error || 'No fue posible finalizar la ronda.');
 
+  Object.assign(state.round,patch);
   clearActive();
 
   logoutToLogin(
@@ -1329,7 +1351,7 @@ document.addEventListener('click',e=>{
 if('serviceWorker' in navigator){
   window.addEventListener('load',async()=>{
     try{
-      const reg=await navigator.serviceWorker.register('./sw.js?v=10.1');
+      const reg=await navigator.serviceWorker.register('./sw.js?v=10.2');
       reg.update().catch(()=>{});
     }catch(e){
       console.warn('Service Worker no disponible',e);
