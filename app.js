@@ -124,6 +124,7 @@ function roundKey(item){
 function archiveConflict(item,error){
   const a=conflicts();
   if(!a.some(x=>x.qid===item.qid)) writeJson(CONFLICT_KEY,[...a,{...item,lastError:error,archivedAt:now()}]);
+  if(!conflicts().some(x=>x.qid===item.qid))throw new Error('Respaldo local no confirmado');
   saveQueue(getQueue().filter(x=>x.qid!==item.qid));
 }
 function expired(r){const t=Date.parse(r?.start);return Number.isFinite(t)&&Date.now()-t>=ROUND_TTL;}
@@ -231,7 +232,7 @@ async function apiDirect(action,payload={}){
     method:'POST',
     headers:{'Content-Type':'text/plain;charset=utf-8'},
     body:JSON.stringify({action,payload})
-  },25000);
+  },45000);
 
   if(!r.ok) throw new Error('HTTP '+r.status);
   return await r.json();
@@ -322,52 +323,70 @@ async function api(action,payload={}){
 
 
 const permanentCodes=new Set(['ROUND_NOT_FOUND','ROUND_MISMATCH','ROUND_CLOSED_OR_EXPIRED','ROUND_START_EXPIRED','ROUND_ACTIVE_CONFLICT','ROUND_AMBIGUOUS','ROUND_ALREADY_CLOSED','ROUND_END_EXPIRED','INVALID_ROUND_END','INVALID_ROUND_START','INVALID_FLOOR','INVALID_FLOOR_TIME','FLOOR_CONFLICT']);
+// Aislamiento de operaciones históricas: corte fijo del incidente.
+const INCIDENT_CUTOFF=Date.parse('2026-12-03T00:00:00-03:00');
+function archiveHistorical(){
+  const q=getQueue();
+  const oldKeys=new Set(q.filter(x=>Date.parse(x.createdAt)<INCIDENT_CUTOFF).map(roundKey).filter(Boolean));
+  for(const item of q){
+    if(Date.parse(item.createdAt)<INCIDENT_CUTOFF || oldKeys.has(roundKey(item)))
+      archiveConflict(item,'Incidente histórico: respaldo pendiente de revisión');
+  }
+}
 async function processQueue(){
   if(syncInProgress || !navigator.onLine || CONFIG.DEMO_MODE)return;
   syncInProgress=true;
   try{
-    updateConnectivityUI(true);
+    archiveHistorical();
+    const tried=new Set();
     while(navigator.onLine){
-      const item=getQueue()[0];if(!item)break;
+      const heads=new Map();
+      for(const x of getQueue()){
+        const k=roundKey(x)||x.qid;
+        if(!heads.has(k))heads.set(k,x);
+      }
+      const item=[...heads.values()].find(x=>!tried.has(roundKey(x)||x.qid) && (!x.nextAttemptAt || Date.now()>=x.nextAttemptAt));
+      if(!item)break;
       const key=roundKey(item);
-      const blocked=key && conflicts().some(x=>roundKey(x)===key);
-      if(blocked){archiveConflict(item,'Ronda con conflicto previo');continue;}
+      if(key && conflicts().some(x=>roundKey(x)===key)){
+        archiveConflict(item,'Ronda con conflicto previo');continue;
+      }
       const payload=remapPayload(item.action,item.payload);
       try{
-        if(item.action==='start') payload.clientRoundId=payload.clientRoundId||'';
-        if(item.action==='saveFloor') payload.eventAt=payload.eventAt||item.createdAt;
-        if(item.action==='interrupt') payload.end=payload.end||item.createdAt;
+        if(item.action==='start')payload.clientRoundId=payload.clientRoundId||payload.id;
+        if(item.action==='saveFloor')payload.eventAt=payload.eventAt||item.createdAt;
+        if(item.action==='interrupt')payload.end=payload.end||item.createdAt;
         const result=await apiDirect(item.action,payload);
         if(result?.ok===true && (item.action!=='start'||result.id)){
           if(item.action==='start')replaceLocalRoundId(item.payload.id,result.id);
           saveQueue(getQueue().filter(x=>x.qid!==item.qid));
-        }else if(permanentCodes.has(result?.code)||result?.error==='Existe una ronda diferente en curso'||result?.error==='Ronda no encontrada'){
+        }else if(permanentCodes.has(result?.code)||['Existe una ronda diferente en curso','Ronda no encontrada','Este piso ya fue registrado'].includes(result?.error)){
           archiveConflict(item,result.error||result.code);
-        }else{
-          throw new Error(result?.error||'Servidor sin confirmación');
-        }
+        }else throw new Error(result?.error||'Servidor sin confirmación');
       }catch(e){
-        saveQueue(getQueue().map(x=>x.qid===item.qid?{...x,attempts:(x.attempts||0)+1,lastError:e.message,lastAttemptAt:now()}:x));
-        scheduleSyncRetry();break;
+        tried.add(key||item.qid);
+        saveQueue(getQueue().map(x=>{
+          if(x.qid!==item.qid)return x;
+          const attempts=(x.attempts||0)+1;
+          return {...x,attempts,lastError:e.message,lastAttemptAt:now(),nextAttemptAt:Date.now()+Math.min(300000,15000*2**Math.min(attempts-1,5))};
+        }));
       }
       updateConnectivityUI(true);
     }
-  }finally{syncInProgress=false;updateConnectivityUI();}
+  }catch(e){console.error('Sincronización detenida; datos conservados',e);}
+  finally{syncInProgress=false;updateConnectivityUI();scheduleSyncRetry();}
 }
-
 let syncRetryTimer=null;
 function scheduleSyncRetry(){
-  if(syncRetryTimer) clearTimeout(syncRetryTimer);
-  if(!navigator.onLine) return;
-  syncRetryTimer=setTimeout(()=>{
-    syncRetryTimer=null;
-    processQueue();
-  },15000);
+  clearTimeout(syncRetryTimer);
+  if(navigator.onLine && getQueue().length)syncRetryTimer=setTimeout(processQueue,15000);
 }
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)processQueue();});
+window.addEventListener('pageshow',()=>processQueue());
 
 function exportPendingBackup(){
   const data={
-    version:'10.0-integridad',
+    version:'10.1-continuidad',
     exportedAt:new Date().toISOString(),
     pending:getQueue(),
     conflicts:conflicts(),
@@ -1310,7 +1329,7 @@ document.addEventListener('click',e=>{
 if('serviceWorker' in navigator){
   window.addEventListener('load',async()=>{
     try{
-      const reg=await navigator.serviceWorker.register('./sw.js?v=10.0');
+      const reg=await navigator.serviceWorker.register('./sw.js?v=10.1');
       reg.update().catch(()=>{});
     }catch(e){
       console.warn('Service Worker no disponible',e);
