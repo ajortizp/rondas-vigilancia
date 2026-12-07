@@ -1,12 +1,13 @@
-const CACHE = 'rv-v10-1-continuidad';
+
+const CACHE = 'rv-v10-2-continuidad';
 
 const APP_SHELL = [
   './',
   './index.html',
-  './styles.css?v=10.1',
-  './config.js?v=10.1',
-  './sites.js?v=10.1',
-  './app.js?v=10.1',
+  './styles.css?v=10.2',
+  './config.js?v=10.2',
+  './sites.js?v=10.2',
+  './app.js?v=10.2',
   './manifest.json',
   './assets/metro-logo.png',
   './assets/building.jpg'
@@ -21,7 +22,7 @@ self.addEventListener('install', event => {
 
     await cache.addAll(
       APP_SHELL.map(url =>
-        new Request(url, {cache: 'reload'})
+        new Request(url, { cache: 'reload' })
       )
     );
 
@@ -39,8 +40,6 @@ self.addEventListener('install', event => {
     } catch (e) {
       console.warn('Lector QR no disponible en caché', e);
     }
-
-    await self.skipWaiting();
   })());
 });
 
@@ -74,46 +73,34 @@ self.addEventListener('fetch', event => {
     url.pathname === scope.pathname ||
     url.pathname === scope.pathname + 'index.html';
 
-  // No interceptar páginas de recuperación.
   if (req.mode === 'navigate') {
     if (!inScope || !isAppNavigation) return;
 
     event.respondWith((async () => {
       const cache = await caches.open(CACHE);
 
+      const cached = await cache.match('./index.html');
+
+      if (cached) return cached;
+
       try {
-        const fresh = await fetch(req, {
-          cache: 'no-store'
-        });
-
-        if (fresh.ok) {
-          await cache.put('./index.html', fresh.clone());
-          return fresh;
-        }
-
-        throw new Error('Página no disponible');
+        return await fetch(req);
       } catch (e) {
-        return (
-          await cache.match('./index.html') ||
-          new Response('Aplicación sin conexión', {
-            status: 503
-          })
-        );
+        return new Response('Aplicación sin conexión', {
+          status: 503
+        });
       }
     })());
 
     return;
   }
 
-  // Solo gestionar recursos propios y lector QR.
   if (!inScope && req.url !== QR_LIB) return;
 
-  // La página de recuperación queda fuera de caché.
   if (url.pathname.endsWith('/recuperacion.html')) return;
 
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
-
     const cached = await cache.match(req);
 
     if (cached) return cached;
