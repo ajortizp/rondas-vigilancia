@@ -1,157 +1,136 @@
-const CACHE='rv-v10-0-integridad';
+const CACHE = 'rv-v10-1-continuidad';
 
-const APP_SHELL=[
+const APP_SHELL = [
   './',
   './index.html',
-  './styles.css?v=10.0',
-  './config.js?v=10.0',
-  './sites.js?v=10.0',
-  './app.js?v=10.0',
+  './styles.css?v=10.1',
+  './config.js?v=10.1',
+  './sites.js?v=10.1',
+  './app.js?v=10.1',
   './manifest.json',
   './assets/metro-logo.png',
   './assets/building.jpg'
 ];
 
-const QR_LIB=
+const QR_LIB =
   'https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js';
 
-self.addEventListener('install',event=>{
-  event.waitUntil((async()=>{
-
-    const cache=await caches.open(CACHE);
+self.addEventListener('install', event => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE);
 
     await cache.addAll(
-      APP_SHELL.map(url=>
-        new Request(url,{cache:'reload'})
+      APP_SHELL.map(url =>
+        new Request(url, {cache: 'reload'})
       )
     );
 
-    // Mantener disponible el lector QR sin conexión.
-    try{
-      const req=new Request(QR_LIB,{
-        mode:'no-cors',
-        cache:'reload'
+    try {
+      const req = new Request(QR_LIB, {
+        mode: 'no-cors',
+        cache: 'reload'
       });
 
-      const res=await fetch(req);
+      const res = await fetch(req);
 
-      if(res.ok || res.type==='opaque'){
-        await cache.put(req,res);
+      if (res.ok || res.type === 'opaque') {
+        await cache.put(req, res);
       }
-
-    }catch(e){
-      console.warn('Lector QR no disponible en caché',e);
+    } catch (e) {
+      console.warn('Lector QR no disponible en caché', e);
     }
 
     await self.skipWaiting();
-
   })());
 });
 
-self.addEventListener('activate',event=>{
-  event.waitUntil((async()=>{
-
-    const keys=await caches.keys();
+self.addEventListener('activate', event => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
 
     await Promise.all(
       keys
-        .filter(k=>k.startsWith('rv-') && k!==CACHE)
-        .map(k=>caches.delete(k))
+        .filter(k => k.startsWith('rv-') && k !== CACHE)
+        .map(k => caches.delete(k))
     );
 
     await self.clients.claim();
-
   })());
 });
 
-self.addEventListener('fetch',event=>{
+self.addEventListener('fetch', event => {
+  const req = event.request;
 
-  const req=event.request;
+  if (req.method !== 'GET') return;
 
-  if(req.method!=='GET') return;
+  const url = new URL(req.url);
+  const scope = new URL(self.registration.scope);
 
-  const url=new URL(req.url);
+  const inScope =
+    url.origin === scope.origin &&
+    url.pathname.startsWith(scope.pathname);
 
-  const sameOrigin=url.origin===self.location.origin;
+  const isAppNavigation =
+    url.pathname === scope.pathname ||
+    url.pathname === scope.pathname + 'index.html';
 
-  const inScope=req.url.startsWith(
-    self.registration.scope
-  );
+  // No interceptar páginas de recuperación.
+  if (req.mode === 'navigate') {
+    if (!inScope || !isAppNavigation) return;
 
-  // No interceptar recursos ajenos a la aplicación.
-  if(!(sameOrigin && inScope) && req.url!==QR_LIB){
-    return;
-  }
+    event.respondWith((async () => {
+      const cache = await caches.open(CACHE);
 
-  // Navegación: cargar la versión instalada rápidamente.
-  if(req.mode==='navigate'){
+      try {
+        const fresh = await fetch(req, {
+          cache: 'no-store'
+        });
 
-    event.respondWith((async()=>{
-
-      const cache=await caches.open(CACHE);
-
-      const cached=await cache.match('./index.html');
-
-      if(cached) return cached;
-
-      try{
-
-        const fresh=await fetch(req);
-
-        if(fresh.ok){
-          await cache.put('./index.html',fresh.clone());
+        if (fresh.ok) {
+          await cache.put('./index.html', fresh.clone());
+          return fresh;
         }
 
-        return fresh;
-
-      }catch(e){
-
-        return new Response(
-          'Aplicación no disponible sin conexión',
-          {
-            status:503,
-            headers:{
-              'Content-Type':'text/plain;charset=utf-8'
-            }
-          }
+        throw new Error('Página no disponible');
+      } catch (e) {
+        return (
+          await cache.match('./index.html') ||
+          new Response('Aplicación sin conexión', {
+            status: 503
+          })
         );
-
       }
-
     })());
 
     return;
-
   }
 
-  // Recursos estáticos: utilizar primero la caché.
-  event.respondWith((async()=>{
+  // Solo gestionar recursos propios y lector QR.
+  if (!inScope && req.url !== QR_LIB) return;
 
-    const cache=await caches.open(CACHE);
+  // La página de recuperación queda fuera de caché.
+  if (url.pathname.endsWith('/recuperacion.html')) return;
 
-    const cached=await cache.match(req);
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE);
 
-    if(cached) return cached;
+    const cached = await cache.match(req);
 
-    try{
+    if (cached) return cached;
 
-      const res=await fetch(req);
+    try {
+      const fresh = await fetch(req);
 
-      if(res.ok || res.type==='opaque'){
-        await cache.put(req,res.clone());
+      if (fresh.ok || fresh.type === 'opaque') {
+        await cache.put(req, fresh.clone());
       }
 
-      return res;
-
-    }catch(e){
-
-      return new Response('',{
-        status:504,
-        statusText:'Offline'
+      return fresh;
+    } catch (e) {
+      return new Response('', {
+        status: 504,
+        statusText: 'Offline'
       });
-
     }
-
   })());
-
 });
